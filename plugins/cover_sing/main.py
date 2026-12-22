@@ -15,6 +15,7 @@ import random
 import re
 import subprocess
 import time
+import tempfile
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -25,6 +26,18 @@ import httpx
 from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.core.star.filter.command import GreedyStr
+
+
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
+
+from cover_pipeline import allowed_source, audio_info, error_reason, render_cover
 
 ROOT = Path(r"D:\QQrobot")
 CLIPS = ROOT / "voice_clips"
@@ -39,8 +52,6 @@ PY = r"D:\QQrobot\venv\Scripts\python.exe"
 FFMPEG = r"C:\Users\venti\miniforge3\Library\bin\ffmpeg.EXE"
 WSL_DISTRO = "Ubuntu-22.04"
 WSL_PY = "/root/.local/share/feiyu-voice/cuda/rvc/venv/bin/python"
-ONEBOX = "http://127.0.0.1:3000"
-TOKEN = ""
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537.36",
       "Referer": "https://www.kugou.com/"}
 # B站 必须用 bilibili 的 Referer，否则 playurl 直接 403
@@ -109,22 +120,58 @@ def _get(url: str, timeout: float = 30) -> bytes:
     return urllib.request.urlopen(req, timeout=timeout).read()
 
 
-def _send_qq(user_id: int, text: str, audio: Path | None = None) -> None:
-    message = []
-    if text:
-        message.append({"type": "text", "data": {"text": text}})
-    if audio is not None:
-        message.append({"type": "record",
-                        "data": {"file": "file:///" + str(audio).replace("\\", "/")}})
-    httpx.post(f"{ONEBOX}/send_private_msg",
-               headers={"Authorization": f"Bearer {TOKEN or _onebot_token()}"},
-               json={"user_id": user_id, "message": message}, timeout=120)
+
+
+
+def _download_bili_audio(client: httpx.Client, url: str, path: Path) -> None:
+    """Read playback ranges and reject incomplete or inconsistent files."""
+    limit = 64 * 1024 * 1024
+    chunk_size = 1024 * 1024
+    offset = 0
+    total_size = None
+    deadline = time.monotonic() + 90
+    with path.open("wb") as stream:
+        while True:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("B站音源下载超时")
+            headers = {**BILI_UA, "Range": f"bytes={offset}-{offset + chunk_size - 1}"}
+            with client.stream("GET", url, headers=headers) as result:
+                result.raise_for_status()
+                expected = None
+                if result.status_code == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", result.headers.get("Content-Range", ""))
+                    if not match:
+                        raise RuntimeError("B站音轨响应缺少完整的分段信息")
+                    start, end, declared_size = map(int, match.groups())
+                    if (start != offset or end < start or end >= declared_size
+                            or end >= offset + chunk_size or declared_size > limit
+                            or (total_size is not None and total_size != declared_size)):
+                        raise RuntimeError("B站音轨分段范围不一致")
+                    total_size = declared_size
+                    expected = end - start + 1
+                elif result.status_code != 200 or offset:
+                    raise RuntimeError("B站音轨续传响应不一致")
+                received = 0
+                for chunk in result.iter_bytes():
+                    received += len(chunk)
+                    if offset + received > limit or (expected is not None and received > expected):
+                        raise RuntimeError("B站音轨响应超出预期大小")
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("B站音源下载超时")
+                    stream.write(chunk)
+                if not received or (expected is not None and received != expected):
+                    raise RuntimeError("B站音轨响应不完整")
+                offset += received
+            if total_size is None or offset == total_size:
+                return
 
 
 class CoverSing(star.Star):
     def __init__(self, context: star.Context) -> None:
         super().__init__(context)
         self._busy = False
+        self._retry_after = 0.0
+        self._auto_task = None
 
     # ---------------- 酷狗 ----------------
     def _kugou_search(self, name: str) -> list[dict]:
@@ -147,43 +194,134 @@ class CoverSing(star.Star):
                 "song": re.sub(r"<[^>]+>", "", str(r.get("SongName") or "")),
                 "singer": re.sub(r"<[^>]+>", "", str(r.get("SingerName") or "")),
                 "duration": dur,
+                "album_id": r.get("AlbumID") or "",
+                "hq_hash": r.get("HQFileHash") or "",
+                "sq_hash": r.get("SQFileHash") or "",
             })
         nk = _norm(name)
         out.sort(key=lambda x: 0 if nk and nk in _norm(x["song"]) else 1)
         return out
 
-    def _kugou_fetch(self, cand: dict, name: str) -> dict:
-        """拿直链、下成 mp3、登记进曲库。"""
-        api = f"https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={cand['hash']}"
-        d = json.loads(_get(api))
-        url = d.get("url") or ""
-        if not url:
-            raise RuntimeError("酷狗这首要会员或者没版权")
-        data = _get(url, timeout=120)
-        stem = f"kg_{cand['hash'][:12]}"
-        dest = CLIPS / "full" / f"{stem}.mp3"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+    def _kg_cookie_parts(self) -> dict:
+        parts = {}
+        for seg in _cookie().split(";"):
+            if "=" in seg:
+                k, v = seg.strip().split("=", 1)
+                parts[k.strip()] = v.strip()
+        return parts
 
-        idx_path = CLIPS / "index.json"
+    def _kg_is_vip(self) -> bool:
+        """secrets/kugou_cookie.txt 里有 KugooID + t（扫码登录后）才算登录了。"""
+        if not COOKIE_FILE.exists():
+            return False
+        parts = self._kg_cookie_parts()
+        return bool(parts.get("KugooID") and parts.get("t"))
+
+    KG_SIGN_KEY = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
+
+    def _kg_play_url(self, hash_: str, album_id: str = "") -> dict:
+        """酷狗网页播放器同款签名接口 songinfo：会员可拿 128 / 320 / 无损 flac。"""
+        parts = self._kg_cookie_parts()
+        mid = parts.get("mid") or parts.get("kg_mid") or hashlib.md5(str(random.random()).encode()).hexdigest()
+        dfid = parts.get("dfid") or parts.get("kg_dfid") or "".join(
+            random.choice("0123456789abcdef") for _ in range(10))
+        params = {
+            "srcappid": "2919",
+            "clientver": "20000",
+            "clienttime": str(int(time.time() * 1000)),
+            "mid": mid,
+            "uuid": mid,
+            "dfid": dfid,
+            "appid": "1014",
+            "platid": "4",
+            "hash": hash_,
+            "album_id": str(album_id or ""),
+            "token": parts.get("t", ""),
+            "userid": parts.get("KugooID", ""),
+        }
+        concat = "".join(f"{k}={params[k]}" for k in sorted(params))
+        params["signature"] = hashlib.md5(
+            (self.KG_SIGN_KEY + concat + self.KG_SIGN_KEY).encode()).hexdigest()
+        url = "https://wwwapi.kugou.com/play/songinfo?" + urllib.parse.urlencode(params)
         try:
-            idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            if not any(f.get("file") == f"full/{stem}.mp3" for f in idx.get("fulls", [])):
-                idx.setdefault("fulls", []).append({
-                    "id": f"full_{stem}", "type": "full", "file": f"full/{stem}.mp3",
-                    "song": name, "bvid": "", "title": f"{cand['song']} - {cand['singer']}",
-                    "up": cand.get("singer", ""), "duration": cand.get("duration", 0),
-                    "source": "kugou",
-                })
-                idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8")
+            data = json.loads(_get(url))
         except Exception as exc:  # noqa: BLE001
-            logger.info(f"[cover] 登记曲库失败：{exc}")
-        return {"file": f"full/{stem}.mp3", "song": name,
-                "title": f"{cand['song']} - {cand['singer']}", "duration": cand.get("duration", 0)}
+            logger.info(f"[cover] 酷狗 songinfo 失败：{exc}")
+            return {}
+        payload = data.get("data") if isinstance(data.get("data"), dict) else {}
+        play = payload.get("play_url") or ""
+        if not play:
+            return {}
+        bitrate = int(payload.get("bitrate") or 0)
+        ext = "flac" if bitrate >= 700 else ("mp3" if bitrate else "mp3")
+        return {"url": play, "bitrate": bitrate, "ext": ext,
+                "size": int(payload.get("filesize") or 0)}
+
+    def _kugou_fetch(self, cand: dict, name: str) -> dict:
+        # 有会员：SQ（无损）→ HQ（320k）→ 128k；没会员只有 128k 一档
+        attempts = []
+        if self._kg_is_vip():
+            if cand.get("sq_hash"):
+                attempts.append(("sq", cand["sq_hash"], "flac"))
+            if cand.get("hq_hash"):
+                attempts.append(("hq", cand["hq_hash"], "mp3"))
+        attempts.append(("128", cand["hash"], "mp3"))
+
+        got, used = {}, None
+        for tag, hash_, ext_hint in attempts:
+            try:
+                found = self._kg_play_url(hash_, cand.get("album_id", ""))
+            except Exception as exc:  # noqa: BLE001
+                logger.info(f"[cover] 酷狗 {tag} 取地址失败：{exc}")
+                continue
+            if found.get("url"):
+                got, used = found, (tag, hash_, ext_hint)
+                break
+
+        if not got:
+            raise RuntimeError("酷狗这个版本没有可用音源（会员音源也没拿到）")
+
+        tag, hash_, ext_hint = used
+        ext = (got.get("ext") or ext_hint or "mp3").lower()
+        if ext not in ("mp3", "flac", "m4a", "ogg", "wav"):
+            ext = ext_hint
+        stem = f"kg_{cand['hash'][:12]}"
+        dest = CLIPS / "full" / f"{stem}.{ext}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".cover-source-", dir=dest.parent) as folder:
+            temporary = Path(folder) / f"source.{ext}"
+            temporary.write_bytes(_get(got["url"], timeout=120))
+            info = audio_info(temporary)
+            if info["duration"] > int(_cfg().get("max_duration", 420)):
+                raise RuntimeError("音源超过时长上限")
+            temporary.replace(dest)
+        item = {"id": f"full_{stem}", "type": "full", "file": f"full/{stem}.{ext}",
+                "song": name, "bvid": "", "title": f"{cand['song']} - {cand['singer']}",
+                "up": cand.get("singer", ""), "duration": round(info["duration"], 2),
+                "source": f"kugou-{tag}", "bitrate": got.get("bitrate") or 0}
+        self._register_source(item)
+        return item
+
+    def _register_source(self, item: dict) -> None:
+        path = CLIPS / "index.json"
+        index = json.loads(path.read_text(encoding="utf-8"))
+        fulls = index.setdefault("fulls", [])
+        previous = next((i for i, row in enumerate(fulls) if row.get("file") == item["file"]), None)
+        if previous is None:
+            fulls.append(item)
+        else:
+            fulls[previous] = item
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False, suffix=".tmp") as stream:
+            temporary = Path(stream.name)
+            json.dump(index, stream, ensure_ascii=False, indent=2)
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
     # ---------------- B站（只要杜比 / Hi-Res 高品质音频） ----------------
-    BAD_TITLE = ("mv", "官方", "自制", "音乐视频", "现场", "live", "伴奏", "纯音乐",
+    BAD_TITLE = ("现场", "live", "伴奏", "纯音乐",
                  "dj", "片段", "合集", "翻唱", "cover", "remix", "反应", "reaction")
 
 
@@ -218,21 +356,34 @@ class CoverSing(star.Star):
             return ""
 
     def _bili_audio_streams(self, bvid: str, cid: int) -> dict:
-        """查这个视频有哪些音频流：hires(flac) / dolby / 188k。"""
         url = (f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}"
                "&fnval=4048&fourk=1")
-        dash = (((self._bili_json(url, timeout=25) or {}).get("data") or {}).get("dash") or {})
-        flac = ((dash.get("flac") or {}).get("audio") or [])
-        dolby = ((dash.get("dolby") or {}).get("audio") or [])
-        normal = sorted((a.get("id"), a.get("baseUrl") or a.get("base_url"))
-                        for a in (dash.get("audio") or []))
-        best_normal = normal[-1] if normal else (None, None)
-        return {
-            "hires_url": flac[0].get("baseUrl") or flac[0].get("base_url") if flac else None,
-            "dolby_url": dolby[0].get("baseUrl") or dolby[0].get("base_url") if dolby else None,
-            "normal_id": best_normal[0],
-            "normal_url": best_normal[1],
-        }
+        payload = self._bili_json(url, timeout=25) or {}
+        if payload.get("code", 0) != 0:
+            raise RuntimeError(f"B站音源查询失败（{payload.get('code')}）")
+        dash = (payload.get("data") or {}).get("dash") or {}
+        def entries(value):
+            if isinstance(value, dict):
+                return [value]
+            return [item for item in value or [] if isinstance(item, dict)]
+        def urls(item):
+            values = [item.get("baseUrl") or item.get("base_url")]
+            values += item.get("backupUrl") or item.get("backup_url") or []
+            return [value for value in values if isinstance(value, str) and value.startswith(("https://", "http://"))]
+        hires = entries((dash.get("flac") or {}).get("audio"))
+        dolby = entries((dash.get("dolby") or {}).get("audio"))
+        normal = sorted(entries(dash.get("audio")), key=lambda item: int(item.get("id") or 0), reverse=True)
+        hi_urls = [u for item in hires for u in urls(item)]
+        dolby_urls = [u for item in dolby for u in urls(item)]
+        normal_urls = urls(normal[0]) if normal else []
+        require = bool(_cfg().get("bili_require_hires", True))
+        allow_normal = not require or bool(_cfg().get("bili_allow_188k", False))
+        candidates = hi_urls or dolby_urls or (normal_urls if allow_normal else [])
+        return {"hires_url": hi_urls[0] if hi_urls else None,
+                "dolby_url": dolby_urls[0] if dolby_urls else None,
+                "normal_url": normal_urls[0] if normal_urls else None,
+                "normal_id": normal[0].get("id") if normal else None,
+                "urls": list(dict.fromkeys(candidates))}
 
     def _bili_search(self, name: str) -> list[dict]:
         """B站搜歌，只留杜比 / Hi-Res 的（非大会员会返回空并说明）。"""
@@ -260,23 +411,24 @@ class CoverSing(star.Star):
                 try:
                     v = self._bili_view(item)
                     title = str(v.get("title") or "")
-                    dur = int(v.get("duration") or 0)
+                    page = (v.get("pages") or [{}])[0]
+                    dur = int(page.get("duration") or v.get("duration") or 0)
                     bvid = v.get("bvid")
                     if not bvid or dur < 45 or dur > int(cfg.get("max_duration", 420)):
                         continue
                     low = title.lower()
-                    if any(b in low for b in self.BAD_TITLE):
+                    if not allowed_source(title, name) or any(b in low for b in self.BAD_TITLE):
                         continue
                     if _norm(name) not in _norm(title):
                         continue
-                    cid = (v.get("pages") or [{}])[0].get("cid")
+                    cid = page.get("cid")
                     st = self._bili_audio_streams(bvid, cid)
                     has_hi = bool(st["hires_url"] or st["dolby_url"])
                     if require and not has_hi and not allow_188:
                         continue
                     cands.append({"bvid": bvid, "title": title, "duration": dur,
                                   "hires": st["hires_url"], "dolby": st["dolby_url"],
-                                  "normal": st["normal_url"], "normal_id": st["normal_id"]})
+                                  "normal": st["normal_url"], "normal_id": st["normal_id"], "urls": st["urls"]})
                 except Exception:
                     continue
             if cands:
@@ -285,64 +437,91 @@ class CoverSing(star.Star):
         return cands
 
     def _bili_fetch(self, cand: dict, name: str) -> dict:
-        """下载选中的音频流（杜比/Hi-Res 优先），转 320k mp3，登记曲库。"""
-        url = cand.get("hires") or cand.get("dolby") or cand.get("normal")
-        if not url:
+        """尝试主备 CDN，解码为无损中间文件后再登记。"""
+        urls = cand.get("urls") or [cand.get("hires") or cand.get("dolby") or cand.get("normal")]
+        urls = list(dict.fromkeys(u for u in urls if u))
+        if not urls:
             raise RuntimeError("这个视频没有可用音频流")
-        kind = "hires" if cand.get("hires") else ("dolby" if cand.get("dolby") else "normal")
-        tmp = OUT / "covers_src"
-        tmp.mkdir(parents=True, exist_ok=True)
-        raw = tmp / f"bili_{cand['bvid']}.src"
-        import httpx
-
-        with httpx.Client(timeout=180, follow_redirects=True) as c:
-            r = c.get(url, headers={**BILI_UA, "Cookie": self._bili_cookie()})
-            r.raise_for_status()
-            raw.write_bytes(r.content)
-
+        OUT.mkdir(parents=True, exist_ok=True)
         stem = f"bili_{cand['bvid']}"
-        dest = CLIPS / "full" / f"{stem}.mp3"
+        dest = CLIPS / "full" / f"{stem}.flac"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([FFMPEG, "-y", "-v", "error", "-i", str(raw), "-b:a", "320k", str(dest)],
-                       capture_output=True, timeout=600)
-        if not dest.exists():
-            raise RuntimeError("B站音频转 mp3 失败")
-
-        idx_path = CLIPS / "index.json"
-        try:
-            idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            if not any(f.get("file") == f"full/{stem}.mp3" for f in idx.get("fulls", [])):
-                idx.setdefault("fulls", []).append({
-                    "id": f"full_{stem}", "type": "full", "file": f"full/{stem}.mp3",
-                    "song": name, "bvid": cand["bvid"], "title": cand["title"],
-                    "up": "", "duration": cand.get("duration", 0),
-                    "source": f"bilibili-{kind}",
-                })
-                idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception as exc:  # noqa: BLE001
-            logger.info(f"[cover] 登记失败：{exc}")
-        return {"file": f"full/{stem}.mp3", "song": name, "title": cand["title"],
-                "duration": cand.get("duration", 0)}
+        last = None
+        with tempfile.TemporaryDirectory(prefix=".cover-source-", dir=dest.parent) as directory:
+            raw, decoded = Path(directory) / "input.src", Path(directory) / "decoded.flac"
+            for url in urls:
+                try:
+                    with httpx.Client(timeout=20, follow_redirects=True) as client:
+                        _download_bili_audio(client, url, raw)
+                    proc = subprocess.run([FFMPEG, "-nostdin", "-y", "-v", "error", "-i", str(raw),
+                                           "-c:a", "flac", str(decoded)], capture_output=True, timeout=600)
+                    if proc.returncode:
+                        raise RuntimeError("B站音源无法解码")
+                    info = audio_info(decoded)
+                    expected_duration = float(cand.get("duration") or 0)
+                    if expected_duration and abs(info["duration"] - expected_duration) > 4:
+                        raise RuntimeError("B站音源时长与页面不符")
+                    if info["duration"] > int(_cfg().get("max_duration", 420)):
+                        raise RuntimeError("音源超过时长上限")
+                    decoded.replace(dest)
+                    break
+                except Exception as exc:
+                    last = exc
+            else:
+                raise RuntimeError("B站主备音源都不可用：" + error_reason(last))
+        kind = "hires" if cand.get("hires") else ("dolby" if cand.get("dolby") else "normal")
+        item = {"id": f"full_{stem}", "type": "full", "file": f"full/{stem}.flac",
+                "song": name, "bvid": cand["bvid"], "title": cand["title"], "up": "",
+                "duration": round(info["duration"], 2), "source": f"bilibili-{kind}"}
+        self._register_source(item)
+        return item
 
     # ---------------- 选歌 ----------------
     def _pick(self, key: str = "") -> dict | None:
         songs = _songs()
-        if not songs:
-            return None
         key = _clean_query(key)
+        def accepted(song):
+            return allowed_source(str(song.get("title") or song.get("song") or ""), key)
         if not key:
-            return random.choice(songs)
+            pool = [song for song in songs if accepted(song)]
+            return random.choice(pool) if pool else None
         if key.isdigit():
             i = int(key)
-            return songs[i - 1] if 1 <= i <= len(songs) else None
-        nk = _norm(key)
-        if nk:
-            for s in songs:
-                if nk in _norm(s.get("song")) or nk in _norm(s.get("title")):
-                    return s
-        for s in songs:
-            if key in str(s.get("song", "")) or key in str(s.get("title", "")):
-                return s
+            return songs[i - 1] if 1 <= i <= len(songs) and accepted(songs[i - 1]) else None
+        normalized = _norm(key)
+        for song in songs:
+            if accepted(song) and normalized and normalized in (_norm(song.get("song")), _norm(song.get("title"))):
+                return song
+        for song in songs:
+            if accepted(song) and normalized and (normalized in _norm(song.get("song")) or normalized in _norm(song.get("title"))):
+                return song
+        return None
+
+    async def _resolve_song(self, key: str) -> dict | None:
+        song = self._pick(key)
+        if song is not None or not key or key.isdigit() or not _cfg().get("online_search", True):
+            return song
+        sources = [(self._kugou_search, self._kugou_fetch, "酷狗"),
+                   (self._bili_search, self._bili_fetch, "B站")]
+        if not self._kg_is_vip():
+            sources.reverse()
+        for search, fetch, label in sources:
+            try:
+                candidates = await asyncio.to_thread(search, key)
+            except Exception as exc:
+                logger.info(f"[cover] {label}搜索不可用：{error_reason(exc)}")
+                continue
+            for candidate in candidates[:3]:
+                title = str(candidate.get("song") or candidate.get("title") or "")
+                if not allowed_source(title, key):
+                    continue
+                # Reject unrelated Kugou results rather than taking the first hit.
+                if label == "酷狗" and _norm(key) not in _norm(title):
+                    continue
+                try:
+                    return await asyncio.to_thread(fetch, candidate, key)
+                except Exception as exc:
+                    logger.info(f"[cover] {label}候选不可用：{error_reason(exc)}")
         return None
 
     def _menu(self) -> str:
@@ -350,33 +529,7 @@ class CoverSing(star.Star):
 
     # ---------------- 生成 ----------------
     def _run(self, mp3: Path) -> Path:
-        OUT.mkdir(parents=True, exist_ok=True)
-        wav = OUT / f"cover_{mp3.stem}.wav"
-        src = f"/mnt/d/QQrobot/voice_clips/{mp3.parent.name}/{mp3.name}"
-        dst = f"/mnt/d/QQrobot/voice_out/{wav.name}"
-        proc = subprocess.run(
-            ["wsl", "-d", WSL_DISTRO, "--", "bash", "-lc",
-             f"cd /root && {WSL_PY} cover_a.py '{src}' --out '{dst}'"],
-            capture_output=True, text=True, timeout=1800, encoding="utf-8", errors="replace",
-        )
-        if not wav.exists():
-            tail = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[-3:]
-            raise RuntimeError("生成失败：" + " / ".join(tail)[:300])
-        COVERS.mkdir(parents=True, exist_ok=True)
-        mp3out = COVERS / f"cover_{mp3.stem}.mp3"
-        subprocess.run(
-            ["wsl", "-d", WSL_DISTRO, "--", "bash", "-lc",
-             f"ffmpeg -y -v error -i '/mnt/d/QQrobot/voice_out/{wav.name}' "
-             f"-b:a 192k '/mnt/d/QQrobot/covers/{mp3out.name}'"],
-            capture_output=True, timeout=600,
-        )
-        if mp3out.exists():
-            try:
-                wav.unlink()
-            except OSError:
-                pass
-            return mp3out
-        return wav
+        return render_cover(mp3, OUT, COVERS)
 
     def _log(self, rec: dict) -> None:
         try:
@@ -388,6 +541,8 @@ class CoverSing(star.Star):
 
     # ---------------- 自动唱 ----------------
     def _due(self) -> bool:
+        if time.monotonic() < self._retry_after:
+            return False
         cfg = _cfg()
         if not cfg.get("enabled", True) or int(cfg.get("auto_daily", 1)) <= 0:
             return False
@@ -404,19 +559,69 @@ class CoverSing(star.Star):
         random.seed()
         return (now.hour + now.minute / 60) >= target
 
+    def _qq_connected(self) -> bool:
+        """QQ 适配器是否真的连上了（反向 WS 客户端在线才算）。"""
+        try:
+            plats = list(self.context.platform_manager.platform_insts or [])
+        except Exception:
+            return True
+        found = False
+        for platform in plats:
+            try:
+                meta = platform.meta()
+            except Exception:
+                continue
+            if meta.name != "aiocqhttp":
+                continue
+            found = True
+            bot = getattr(platform, "bot", None)
+            if bot is None:
+                continue
+            if hasattr(bot, "_wsr_api_clients"):
+                if getattr(bot, "_wsr_api_clients", None) or getattr(bot, "_wsr_event_clients", None):
+                    return True
+            else:
+                return True
+        return not found
+
     async def _auto(self) -> None:
         if self._busy or not self._due():
             return
         self._busy = True
         try:
+            target = int(_cfg().get("notify_qq") or 0)
+            if target and not self._qq_connected():
+                logger.info("[cover] QQ 还没连上，这轮先不唱，等它连上")
+                return
             song = self._pick()
             if not song:
                 return
             mp3 = await asyncio.to_thread(self._run, CLIPS / song["file"])
-            target = int(_cfg().get("notify_qq") or 0)
             if target:
-                await asyncio.to_thread(
-                    _send_qq, target, f"我刚才自己唱了首《{song.get('song', '')}》，你听听", mp3)
+                origin = None
+                for platform in self.context.platform_manager.platform_insts:
+                    meta = platform.meta()
+                    if meta.name == "aiocqhttp":
+                        origin = f"{meta.id}:FriendMessage:{target}"
+                        break
+                if not origin:
+                    raise RuntimeError("QQ适配器未连接，成品已保留")
+                sent = False
+                last_exc = None
+                for attempt in range(4):
+                    try:
+                        sent = await self.context.send_message(origin, MessageChain([
+                            Comp.Plain(f"刚唱好《{song.get('song', '')}》，给你听"),
+                            Comp.Record.fromFileSystem(str(mp3)),
+                        ]))
+                        if sent:
+                            break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                    await asyncio.sleep(10)
+                if not sent:
+                    detail = error_reason(last_exc) if last_exc else "无响应"
+                    raise RuntimeError(f"QQ没有确认发送成功，成品已保留（{detail}）")
             st = _state()
             today = datetime.now().strftime("%Y-%m-%d")
             if st.get("date") != today:
@@ -425,30 +630,48 @@ class CoverSing(star.Star):
             STATE.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
             self._log({"auto": True, "song": song.get("song"), "ok": True})
         except Exception as exc:  # noqa: BLE001
-            logger.info(f"[cover] 自动唱失败：{exc}")
+            self._retry_after = time.monotonic() + 15 * 60
+            logger.info(f"[cover] 自动唱失败，15分钟后再试：{error_reason(exc)}")
             self._log({"auto": True, "error": str(exc)[:200]})
         finally:
             self._busy = False
 
-    @filter.on_astrbot_loaded()
-    async def on_loaded(self) -> None:
-        async def loop() -> None:
-            while True:
-                await asyncio.sleep(90)
-                try:
-                    await self._auto()
-                except Exception as exc:  # noqa: BLE001
-                    logger.info(f"[cover] tick 出错：{exc}")
+    async def initialize(self) -> None:
+        # Retire the old untracked scheduler once, when upgrading this plugin.
+        old_tasks = []
+        for task in asyncio.all_tasks():
+            code = getattr(task.get_coro(), "cr_code", None)
+            if code and code.co_filename == __file__ and code.co_qualname == "CoverSing.on_loaded.<locals>.loop":
+                task.cancel()
+                old_tasks.append(task)
+        if old_tasks:
+            await asyncio.gather(*old_tasks, return_exceptions=True)
+        self._auto_task = asyncio.create_task(self._auto_loop(), name="cover_sing.auto")
+        logger.info(f"[cover] 调度已启动，回收旧任务 {len(old_tasks)} 个")
 
-        asyncio.create_task(loop())
+    async def terminate(self) -> None:
+        if self._auto_task:
+            self._auto_task.cancel()
+            await asyncio.gather(self._auto_task, return_exceptions=True)
+
+    async def _auto_loop(self) -> None:
+        while True:
+            await asyncio.sleep(90)
+            if not _gate_active():
+                continue
+            try:
+                await self._auto()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info(f"[cover] tick失败：{error_reason(exc)}")
 
     # ---------------- 入口 ----------------
-    @filter.regex(r"^[/\\]?\s*(?:翻唱|唱)\s*[:：]?\s*(?P<q>.+)$")
+    @filter.regex('^[/\\\\]?\\s*(?:翻唱\\s*[:：]?\\s*(?P<q>.+)|唱(?:\\s*[:：《「]\\s*|\\s+)(?P<song>.+))$')
     async def cmd_cover_loose(self, event: AstrMessageEvent):
-        m = re.search(r"^[/\\]?\s*(?:翻唱|唱)\s*[:：]?\s*(?P<q>.+)$",
-                      event.get_message_str().strip())
-        async for r in self._sing(event, m.group("q") if m else ""):
-            yield r
+        match = re.search('^[/\\\\]?\\s*(?:翻唱\\s*[:：]?\\s*(?P<q>.+)|唱(?:\\s*[:：《「]\\s*|\\s+)(?P<song>.+))$', event.get_message_str().strip())
+        async for result in self._sing(event, (match.group("q") or match.group("song")) if match else ""):
+            yield result
         event.stop_event()
 
     @filter.command("翻唱", alias={"唱一首", "唱个歌"})
@@ -458,84 +681,50 @@ class CoverSing(star.Star):
 
     async def _sing(self, event: AstrMessageEvent, raw: str):
         if self._busy:
-            yield event.plain_result("正在唱上一首，等我唱完")
+            yield event.plain_result("正在处理上一首，等我完成")
             return
-        key = _clean_query(raw)
-        song = self._pick(key)
-        if song is None and key and _cfg().get("online_search", True):
-            # 先 B站（188k，音质更好）
-            yield event.plain_result(f"曲库里没有《{key}》，去 B站 找…")
-            try:
-                bcands = await asyncio.to_thread(self._bili_search, key)
-            except Exception as exc:  # noqa: BLE001
-                bcands = []
-                logger.info(f"[cover] B站搜索异常：{exc}")
-            if bcands:
-                yield event.plain_result(f"B站找到：{bcands[0]['title'][:40]}，下载中…")
-                try:
-                    song = await asyncio.to_thread(self._bili_fetch, bcands[0], key)
-                except Exception as exc:  # noqa: BLE001
-                    yield event.plain_result(f"B站没下来（{exc}），去酷狗再试…")
-
-            # B站 没有 → 酷狗 兜底
-            if song is None:
-                yield event.plain_result("去酷狗找…")
-                try:
-                    cands = await asyncio.to_thread(self._kugou_search, key)
-                except Exception as exc:  # noqa: BLE001
-                    cands = []
-                    logger.info(f"[cover] 酷狗搜索异常：{exc}")
-                if cands:
-                    yield event.plain_result(f"酷狗找到：{cands[0]['song']} - {cands[0]['singer']}，下载中…")
-                    try:
-                        song = await asyncio.to_thread(self._kugou_fetch, cands[0], key)
-                    except Exception as exc:  # noqa: BLE001
-                        yield event.plain_result(f"酷狗也没下来：{exc}")
-
-            if song is None:
-                yield event.plain_result(f"B站和酷狗都没找到《{key}》。\n曲库现有：{self._menu()}")
-
-        if song is None:
-            return
-
         self._busy = True
         try:
+            key = _clean_query(raw)
+            if key and self._pick(key) is None:
+                yield event.plain_result(f"查找《{key}》的可用音源…")
+            song = await self._resolve_song(key)
+            if song is None:
+                yield event.plain_result(f"没找到对应的可用音源。曲库：{self._menu()}")
+                return
             title = song.get("song", "")
-            yield event.plain_result(f"唱《{title}》…大概 30 秒")
-            mp3 = await asyncio.to_thread(self._run, CLIPS / song["file"])
-            yield event.chain_result([Comp.Record.fromFileSystem(str(mp3))])
-            self._log({"song": title, "by": str(event.get_sender_id())})
-        except Exception as exc:  # noqa: BLE001
-            logger.info(f"[cover] 翻唱失败：{exc}")
-            yield event.plain_result(f"没唱成：{exc}")
+            yield event.plain_result(f"开始翻唱《{title}》，完成后发给你")
+            audio = await asyncio.to_thread(self._run, CLIPS / song["file"])
+            yield event.chain_result([Comp.Record.fromFileSystem(str(audio))])
+            self._log({"song": title, "by": str(event.get_sender_id()), "stage": "rendered", "file": audio.name})
+        except Exception as exc:
+            self._log({"stage": "failed", "error": error_reason(exc)})
+            yield event.plain_result(f"这次没唱成：{error_reason(exc)}")
         finally:
             self._busy = False
 
     @filter.llm_tool(name="cover_sing")
     async def tool_cover(self, event: AstrMessageEvent, which: str = "") -> str:
-        """唱一首歌：曲库有就直接唱，没有就去酷狗找。
+        """用鲸鱼娘的音色重新翻唱歌曲。用户让你唱歌、翻唱或唱新歌时用这个工具；曲库条目也是输入音源，会重新分轨、换声、混音。需要播放现有原录音才用 sing_a_clip。
 
         Args:
-            which(string): 歌名或序号，可留空（随机）。
+            which(string): 歌名或曲库序号，留空随机。
         """
+        if self._busy:
+            return "正在处理上一首，这次没有开始新的翻唱。"
+        self._busy = True
         try:
-            key = _clean_query(which)
-            song = self._pick(key)
-            if song is None and key and _cfg().get("online_search", True):
-                bcands = await asyncio.to_thread(self._bili_search, key)
-                if bcands:
-                    song = await asyncio.to_thread(self._bili_fetch, bcands[0], key)
-                if song is None:
-                    cands = await asyncio.to_thread(self._kugou_search, key)
-                    if cands:
-                        song = await asyncio.to_thread(self._kugou_fetch, cands[0], key)
+            song = await self._resolve_song(_clean_query(which))
             if song is None:
-                return f"曲库没有，酷狗也没搜到。现有：{self._menu()}"
-            mp3 = await asyncio.to_thread(self._run, CLIPS / song["file"])
-            await self.context.send_message(
-                event.unified_msg_origin,
-                MessageChain([Comp.Record.fromFileSystem(str(mp3))]),
-            )
-            return f"（唱了《{song.get('song', '')}》）"
-        except Exception as exc:  # noqa: BLE001
-            return f"没唱成：{exc}"
+                return "没有找到对应的可用音源，可以补充歌手或换一首。"
+            audio = await asyncio.to_thread(self._run, CLIPS / song["file"])
+            sent = await self.context.send_message(event.unified_msg_origin, MessageChain([Comp.Record.fromFileSystem(str(audio))]))
+            self._log({"song": song.get("song"), "by": str(event.get_sender_id()), "stage": "sent" if sent else "delivery_failed", "file": audio.name})
+            if not sent:
+                return "翻唱已完成，QQ 没有确认发送成功，成品已保留。"
+            return f"已完成并发送《{song.get('song', '')}》的翻唱。"
+        except Exception as exc:
+            self._log({"stage": "failed", "error": error_reason(exc)})
+            return "这次没有完成翻唱：" + error_reason(exc)
+        finally:
+            self._busy = False

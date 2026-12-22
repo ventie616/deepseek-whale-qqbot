@@ -271,7 +271,7 @@ class Main(star.Star):
 
     @filter.llm_tool(name="sing_a_clip")
     async def sing_tool(self, event: AstrMessageEvent, song: str = "", full: bool = False):
-        """给主人唱歌。本机已有素材，优先用这个；默认发 12 秒节选，主人说"整首/完整版"时才发全长。
+        """播放素材库已有的原录音，不进行音色转换。只有用户要听素材、原声或录好的片段时使用；用户要求你唱歌、翻唱或唱新歌时应使用 cover_sing。默认放 12 秒节选，整首须 full=True。
 
         Args:
             song(string): 歌名关键词，留空随机
@@ -282,4 +282,4 @@ class Main(star.Star):
             return err
         self._queue(event, info)
         kind = "整首" if info.get("type") == "full" else "一段"
-        return f"要唱{kind}《{info.get('song')}》，跟主人说一句再放"
+        return f"准备播放曲库原录音{kind}《{info.get('song')}》，这次没有进行翻唱，不要称为刚唱的"

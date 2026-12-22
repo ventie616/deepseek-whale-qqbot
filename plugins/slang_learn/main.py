@@ -5,7 +5,7 @@
 - 存进 slang.json，同类词只累加权重，不重复
 - 聊天时把最新的几条以极短提示注入 system prompt（不写进历史）
 - 支持 /学词 手动学、/热词 看学了什么、/学词 off 关掉
-"""
+r"""
 
 from __future__ import annotations
 

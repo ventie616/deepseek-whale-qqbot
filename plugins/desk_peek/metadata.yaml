@@ -1,0 +1,5 @@
+name: desk_peek
+desc: 她能看见主人在用什么窗口（只读前台标题，权限可控）
+version: 1.0.0
+author: local
+repo: ""

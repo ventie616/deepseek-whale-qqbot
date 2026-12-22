@@ -1181,6 +1181,137 @@ def archive_summary(stamp: str) -> str:
     return ""
 
 
+
+RUNTIME_SWITCH = ROOT / "runtime_switch.json"
+
+
+def switch_status() -> dict:
+    try:
+        d = json.loads(RUNTIME_SWITCH.read_text(encoding="utf-8")) or {}
+    except Exception:
+        d = {}
+    return {"active": bool(d.get("active")), "since": d.get("since"), "by": d.get("by")}
+
+
+def switch_set(active: bool) -> dict:
+    data = {"active": bool(active), "since": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "by": "console"}
+    try:
+        RUNTIME_SWITCH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return data
+
+
+
+DESK_CFG = ROOT / "desk_peek.json"
+
+
+def desk_status() -> dict:
+    try:
+        d = json.loads(DESK_CFG.read_text(encoding="utf-8")) or {}
+    except Exception:
+        d = {}
+    return {"enabled": bool(d.get("enabled")), "screenshots": bool(d.get("screenshots"))}
+
+
+def desk_set(**kw) -> dict:
+    try:
+        d = json.loads(DESK_CFG.read_text(encoding="utf-8")) or {}
+    except Exception:
+        d = {}
+    d.update({k: bool(v) for k, v in kw.items()})
+    DESK_CFG.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+    return desk_status()
+
+
+
+AB_NAME = "AstrBot"
+AB_PORT = 6185
+AB_BAT = ROOT / "_astrbot.bat"
+
+
+def ab_status() -> dict:
+    import psutil
+
+    pid = None
+    for c in psutil.net_connections(kind="inet"):
+        if c.laddr and c.laddr.port == AB_PORT and c.status == "LISTEN":
+            pid = c.pid
+            break
+    running = bool(pid)
+    up_sec = None
+    if pid:
+        try:
+            p = psutil.Process(pid)
+            up_sec = int(time.time() - p.create_time())
+        except Exception:
+            pass
+    return {"running": running, "port": AB_PORT, "pid": pid, "uptime_sec": up_sec}
+
+
+def ab_start() -> dict:
+    if ab_status()["running"]:
+        return {"ok": True, "started": False, "note": "已经在跑"}
+    subprocess.Popen(["cmd", "/c", str(AB_BAT)], cwd=str(ROOT),
+                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                     close_fds=True)
+    return {"ok": True, "started": True}
+
+
+def ab_stop() -> dict:
+    import psutil
+
+    killed = []
+    for c in psutil.net_connections(kind="inet"):
+        if c.laddr and c.laddr.port == AB_PORT and c.status == "LISTEN" and c.pid:
+            try:
+                p = psutil.Process(c.pid)
+                for ch in p.children(recursive=True):
+                    try:
+                        ch.kill()
+                    except Exception:
+                        pass
+                p.kill()
+                killed.append(c.pid)
+            except Exception:
+                pass
+    return {"ok": True, "killed": killed}
+
+
+def ab_logs(lines: int = 200) -> str:
+    d = ROOT / "astrbot" / "data" / "data" / "logs"
+    if not d.exists():
+        return ""
+    files = sorted(d.glob("*"), key=lambda p: p.stat().st_mtime)
+    if not files:
+        return ""
+    try:
+        return "\n".join(files[-1].read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+    except OSError:
+        return ""
+
+
+
+def ab_proxy(method: str, sub: str, body: bytes = b"", headers: dict | None = None) -> tuple:
+    """把请求转给 127.0.0.1:6185，返回 (status, content_type, bytes)。"""
+    import urllib.error
+    import urllib.request
+
+    url = "http://127.0.0.1:6185/" + sub.lstrip("/")
+    req = urllib.request.Request(url, data=body if method == "POST" else None, method=method)
+    for k, v in (headers or {}).items():
+        if k.lower() in ("authorization", "content-type", "cookie"):
+            req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.headers.get("Content-Type", "application/octet-stream"), r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type", "text/plain"), e.read()
+    except Exception as e:  # noqa: BLE001
+        return 502, "application/json", json.dumps({"ok": False, "error": str(e)}).encode()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "WhaleConsole/1.0"
 
@@ -1383,6 +1514,25 @@ class Handler(BaseHTTPRequestHandler):
             hrs = int((q.get("hours") or ["48"])[0] or 48)
             self._json(emotion_history(min(max(hrs, 1), 24 * 14)))
             return
+        if path.startswith("/astrbot/"):
+            sub = path[len("/astrbot/"):] + (("?" + u.query) if u.query else "")
+            st, ct, data = ab_proxy("GET", sub)
+            self._send(st, data, ct)
+            return
+        if path == "/api/astrbot/status":
+            self._json({"ok": True, **ab_status()})
+            return
+        if path == "/api/astrbot/logs":
+            q = parse_qs(u.query)
+            n = int((q.get("lines") or ["200"])[0] or 200)
+            self._json({"ok": True, "text": ab_logs(min(max(n, 20), 2000))})
+            return
+        if path == "/api/switch":
+            self._json({"ok": True, **switch_status()})
+            return
+        if path == "/api/desk":
+            self._json({"ok": True, **desk_status()})
+            return
         if path == "/api/status":
             self._json(status())
             return
@@ -1519,6 +1669,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
 
         u = urlparse(self.path)
+        if u.path == "/api/desk":
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+            kw = {}
+            if "enabled" in body:
+                kw["enabled"] = body["enabled"]
+            if "screenshots" in body:
+                kw["screenshots"] = body["screenshots"]
+            self._json({"ok": True, **desk_set(**kw)})
+            return
+        if u.path.startswith("/astrbot/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n) if n else b""
+            sub = u.path[len("/astrbot/"):] + (("?" + u.query) if u.query else "")
+            st, ct, data = ab_proxy("POST", sub, raw, dict(self.headers))
+            self._send(st, data, ct)
+            return
+        if u.path in ("/api/astrbot/start", "/api/astrbot/stop", "/api/astrbot/restart"):
+            act = u.path.rsplit("/", 1)[-1]
+            if act == "start":
+                self._json({"ok": True, "action": act, **ab_start()})
+            elif act == "stop":
+                self._json({"ok": True, "action": act, **ab_stop()})
+            else:
+                ab_stop()
+                time.sleep(2)
+                self._json({"ok": True, "action": act, **ab_start()})
+            return
+        if u.path == "/api/switch":
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
+            self._json({"ok": True, **switch_set(bool(body.get("active")))})
+            return
         if u.path == "/api/knowledge/rebuild":
             if not self._authorized():
                 self._json({"ok": False, "error": "unauthorized"}, 401)

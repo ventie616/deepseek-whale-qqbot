@@ -41,7 +41,8 @@ SIMPLE_PAT = re.compile(
 TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "bili_": ("B站", "b站", "视频", "刷", "热门", "排行", "up主", "UP主", "推荐", "投稿"),
     "anime_lookup": ("番", "剧", "动画", "动漫"),
-    "sing_a_clip": ("唱", "歌"),
+    "cover_sing": ("翻唱", "唱", "换成你的声音"),
+    "sing_a_clip": ("原声", "原录音", "素材", "录好的", "播放片段"),
     "write_diary": ("日记",),
     "read_diary": ("日记",),
     "my_interests": ("兴趣", "喜欢", "爱看"),
@@ -50,10 +51,11 @@ TOOL_TRIGGERS: dict[str, tuple[str, ...]] = {
     "timeline": ("时间线", "今天干", "上午", "下午都", "昨晚"),
     "browse_history": ("浏览记录",),
     "group_recap": ("群里", "大家", "总结"),
+    "peek_desktop": ("在干嘛", "干什么", "在做什么", "看我在", "我屏幕", "我电脑", "我在用", "看屏幕"),
     "web_": ("搜", "查一下", "查查", "查查资料", "帮我查", "新闻", "最新", "官网", "网址", "链接", "是什么", "谁是", "怎么样", "为什么", "多少", "哪年", "什么时候", "百科", "资料", "了解", "介绍", "出处", "来源"),
 }
 
-CORE_KEEP = {"search_chat", "who_is", "remember_member"}
+CORE_KEEP = {"search_chat", "who_is", "remember_member", "peek_desktop"}
 
 
 def _tool_name(tool) -> str:
@@ -76,20 +78,15 @@ class Main(star.Star):
         text = str(getattr(req, "prompt", "") or "").strip()
         has_media = bool(getattr(req, "image_urls", None)) or bool(getattr(req, "audio_urls", None))
 
+        low = text.lower()
+        wants_tool = any(k.lower() in low for keys in TOOL_TRIGGERS.values() for k in keys)
+
         # 0) 全部走 flash（试线路用）
         if _cfg().get("force_flash"):
             req.model = FLASH_MODEL
             # 短寒暄连工具也不用挂，省几千 token 的 schema
             # 没提到任何工具相关词的短消息 → 不挂工具（省几千 token 的 schema）
-            low = text.lower()
-            wants_tool = any(
-                (k.lower() in low)
-                for keys in TOOL_TRIGGERS.values()
-                for k in keys
-            )
-            casual = (not has_media and not wants_tool and len(text) <= 40) or (
-                len(text) <= 6 and not has_media
-            )
+            casual = not has_media and not wants_tool and len(text) <= 40
             if casual and getattr(req, "func_tool", None):
                 req.func_tool = ToolSet()
                 if self._last_model != "flash-forced-noTool":
@@ -104,6 +101,7 @@ class Main(star.Star):
         # 1) 简单闲聊 -> flash，且不需要工具
         simple = (
             len(text) <= 24
+            and not wants_tool
             and not has_media
             and (SIMPLE_PAT.match(text) is not None or len(text) <= 3)
         )

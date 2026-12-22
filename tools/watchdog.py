@@ -33,8 +33,13 @@ BOOT_TIMEOUT = 150
 WINDOW = 900
 MAX_RESTARTS = 3
 
+# 只自动守护 AstrBot。SnowLuma 不自动拉起 —— 由控制台「服务」页手动启动。
 SERVICES = {
     6185: {"name": "AstrBot", "bat": ROOT / "_astrbot.bat"},
+}
+
+# 这些端口只展示、不自动重启（SnowLuma 走手动）
+MANUAL_ONLY = {
     5099: {"name": "SnowLuma", "bat": ROOT / "_snowluma.bat"},
 }
 
@@ -133,6 +138,7 @@ def main() -> int:
                 continue
 
             state = {}
+            manual = {p: port_up(p) for p in MANUAL_ONLY}
             for port, svc in SERVICES.items():
                 up = port_up(port)
                 state[port] = up

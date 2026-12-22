@@ -1,0 +1,364 @@
+{
+  "analyzer_model": {
+    "type": "string",
+    "description": "秘书模型",
+    "hint": "这个模型不负责回复，只负责先看一眼群里聊什么，决定要不要让助理接话。建议选快、便宜的小模型。",
+    "_special": "select_provider",
+    "default": ""
+  },
+  "image_caption_provider_id": {
+    "type": "string",
+    "description": "图片理解模型",
+    "hint": "助理自己看不懂历史图片时，用这个模型帮忙看一眼。AstrBot 已经开了图片转文字就留空，免得同一张图看两遍。",
+    "_special": "select_provider",
+    "default": ""
+  },
+  "is_reasoning_model": {
+    "type": "bool",
+    "description": "秘书会先思考再判断",
+    "hint": "默认开启。秘书模型如果会先思考再回答，就保持开启，让它只把判断结果交回来；关闭后，它会先把思考过程写出来，再给结果（JSON）。",
+    "default": true
+  },
+
+  "timing": {
+    "type": "object",
+    "description": "[回复节奏] 助理的作息",
+    "hint": "被叫到后先等多久、秘书多久看一眼群、回完话歇多久、被叫到后陪聊多久。",
+    "items": {
+      "waiting_time": {
+        "type": "float",
+        "description": "回复后休息多久（秒）",
+        "hint": "回完一次话后，它会歇一会儿；这段时间里普通群消息先不重新判断，被点名可以提前。默认 30 秒。",
+        "default": 30.0
+      },
+      "assistant_debounce_time": {
+        "type": "float",
+        "description": "被点名后先等多久（秒）",
+        "hint": "有人 @ 或叫到它后，先等一下，把大家补充的话合在一起，再交给秘书判断。默认 1 秒。",
+        "default": 1.0
+      },
+      "secretary_debounce_time": {
+        "type": "float",
+        "description": "秘书多久看一眼群（秒）",
+        "hint": "没人点名时，秘书每隔这么久看一眼群，把陆续来的消息合起来，判断要不要主动接话；主动应答也按这个间隔触发。默认 30 秒。",
+        "default": 30.0
+      },
+      "accelerate_debounce_time": {
+        "type": "float",
+        "description": "等待中又被叫到，缩短到多久（秒）",
+        "hint": "消息还在等待汇总时又有人叫到它，这次等待会立刻缩短到这么久再判断。默认 1 秒。",
+        "default": 1.0
+      },
+      "observation_timeout": {
+        "type": "int",
+        "description": "被叫到后陪聊多久（秒）",
+        "hint": "被叫到后，它最多陪聊这么久；超过后，收到下一条消息时会回到安静潜水。默认 60 秒。",
+        "default": 60
+      }
+    }
+  },
+
+  "energy": {
+    "type": "object",
+    "description": "[能量设置] 助理的精力",
+    "hint": "回复会消耗精力，过一会儿自动恢复。精力低时更少主动接话；被点名不受限制。改这里只影响之后的计算，不会重置已有群的精力。",
+    "items": {
+      "initial_energy": {
+        "type": "float",
+        "description": "初始精力",
+        "hint": "每个群刚开始算账时，给它的初始精力。默认 100。",
+        "default": 100.0
+      },
+      "max_energy": {
+        "type": "float",
+        "description": "精力上限",
+        "hint": "恢复时最多涨到这个值。默认 100。",
+        "default": 100.0
+      },
+      "min_energy": {
+        "type": "float",
+        "description": "精力下限",
+        "hint": "扣精力时最多扣到这个值。默认 -100。",
+        "default": -100.0
+      },
+      "recovery_per_second": {
+        "type": "float",
+        "description": "每秒自动恢复",
+        "hint": "每隔一会儿自动回一点精力。默认每秒 0.6。",
+        "default": 0.6
+      },
+      "base_reply_cost": {
+        "type": "float",
+        "description": "回一次话扣多少",
+        "hint": "只要真正回了话，就固定扣这些精力。默认 14。",
+        "default": 14.0
+      },
+      "reply_cost_per_character": {
+        "type": "float",
+        "description": "每多说一个字再扣多少",
+        "hint": "按最终发出去的字数额外扣精力。默认每字 0.12。",
+        "default": 0.12
+      }
+    }
+  },
+
+  "reply_length": {
+    "type": "object",
+    "description": "[回复长度] 回复字数",
+    "hint": "这是给模型的字数提醒，不会强行截断；出现触发词时改用更长的上限。",
+    "items": {
+      "focus_instructions": {
+        "type": "string",
+        "description": "哪些词会让它多说几句（空格分隔）",
+        "hint": "消息里出现任意一个词，这次就按更长的上限回复。默认：分析 总结 好好想想 为什么 到底。",
+        "default": "分析 总结 好好想想 为什么 到底"
+      },
+      "normal_reply_max_chars": {
+        "type": "int",
+        "description": "平时回复最多多少字",
+        "hint": "平时没有触发词时的字数上限。默认 20。",
+        "default": 20
+      },
+      "focus_reply_max_chars": {
+        "type": "int",
+        "description": "认真回答时最多多少字",
+        "hint": "认真回答时的字数上限，不能小于上面的平时上限。默认 200。",
+        "default": 200
+      }
+    }
+  },
+
+  "leave_reply": {
+    "type": "object",
+    "description": "主动应答",
+    "hint": "没被点名时，它也可能主动接一句；每次只接一句，接完继续潜水，几种情况共用冷却时间。",
+    "items": {
+      "leave_echo_reply": {
+        "type": "bool",
+        "description": "有人复读时主动接一句",
+        "hint": "开启后，同一句话短时间内重复到设定次数，它就主动接一句。",
+        "default": false
+      },
+      "leave_dense_reply": {
+        "type": "bool",
+        "description": "群里热聊时主动接一句",
+        "hint": "开启后，短时间内多人连续发言达到设定条件，它就主动接一句。",
+        "default": false
+      },
+      "echo_detection_threshold": {
+        "type": "int",
+        "description": "同一句话重复几次算复读",
+        "hint": "统计时间内，同一句话出现到这个次数，就触发主动应答。",
+        "default": 3
+      },
+      "echo_detection_window": {
+        "type": "int",
+        "description": "复读按多久统计（秒）",
+        "hint": "只统计最近这段时间里重复出现的同一句话。",
+        "default": 30
+      },
+      "dense_conversation_threshold": {
+        "type": "int",
+        "description": "多少条消息算热聊",
+        "hint": "统计时间内消息数达到这个值，才认为群里正在热聊。",
+        "default": 30
+      },
+      "dense_conversation_window": {
+        "type": "int",
+        "description": "热聊按多久统计（秒）",
+        "hint": "只统计最近这段时间里发出的消息。",
+        "default": 600
+      },
+      "min_participant_count": {
+        "type": "int",
+        "description": "至少几个人在聊才算热聊",
+        "hint": "参与发言的人数达到这个值，才认为多人正在热聊。",
+        "default": 5
+      },
+      "leave_lone_reply": {
+        "type": "bool",
+        "description": "冷场关怀",
+        "hint": "有人连续说了几句却没人理，它主动接一句，把话头接住。",
+        "default": false
+      },
+      "familiarity_cooldown_duration": {
+        "type": "int",
+        "description": "两次主动应答至少隔多久（秒）",
+        "hint": "复读、热聊或冷场接话触发过一次后，这段时间内不会再主动开口。默认 1800（30 分钟）。",
+        "default": 1800
+      }
+    }
+  },
+
+  "wake_interaction": {
+    "type": "object",
+    "description": "[点名与交互] 怎么叫它、什么时候闭嘴",
+    "hint": "哪些叫法算点名、被点名后是否一定回复、哪些人会被忽略，以及什么时候闭嘴、什么时候张嘴。",
+    "items": {
+      "enter_on_mention_only": {
+        "type": "bool",
+        "description": "只被点名才理人",
+        "hint": "开启后，平时只有 @ 它或叫到唤醒词才会理人；关闭后，任何群消息都可能触发判断。",
+        "default": true
+      },
+      "force_reply_when_summoned": {
+        "type": "bool",
+        "description": "被点名就一定回复",
+        "hint": "开启后，只要叫到人格名或唤醒词就直接回复；用唤醒词叫到时，还要受下面的冷却限制。",
+        "default": true
+      },
+      "reply_even_not_questioned": {
+        "type": "bool",
+        "description": "没被提问也愿意接话",
+        "hint": "关闭时，只在有人求助或话题让它感兴趣时才回；开启后，打招呼和闲聊也可能回。",
+        "default": true
+      },
+      "block_unapproved_wake_non_command": {
+        "type": "bool",
+        "description": "判断不该回的点名直接拦掉",
+        "hint": "开启后，被当成点名、但判断不该接的消息会被直接忽略。",
+        "default": false
+      },
+      "alias": {
+        "type": "string",
+        "description": "唤醒词（怎么叫它）",
+        "hint": "群里说出这些词就算点名；多个用 | 分隔。默认 AI|助手。",
+        "default": "AI|助手"
+      },
+      "ignored_sender_ids": {
+        "type": "list",
+        "description": "忽略这些群成员（QQ 号）",
+        "hint": "仅群聊生效。填写发送者 QQ 号，可填多个；这些人的消息不会写入新记录，也不会触发判断或回复；已有记录保留。默认空列表，不忽略任何人。",
+        "items": { "type": "string" },
+        "default": []
+      },
+      "alias_wake_cooldown_seconds": {
+        "type": "float",
+        "description": "叫到一次后，多久不再重复应答（秒）",
+        "hint": "只对群聊里的唤醒词点名生效。叫到一次后，这段时间内再叫到只按普通消息处理；直接 @、引用回复、命令和私聊不受影响。填 0 表示不限制。默认 1 秒。",
+        "default": 1
+      },
+      "slap_words": {
+        "type": "string",
+        "description": "掌嘴词",
+        "hint": "听到这些词就闭嘴；多个词用 | 分隔。默认：闭嘴。",
+        "default": "闭嘴"
+      },
+      "speak_words": {
+        "type": "string",
+        "description": "张嘴词",
+        "hint": "闭嘴期间，听到这些词就重新开口；多个词用 | 分隔。默认：张嘴。",
+        "default": "张嘴"
+      },
+      "silence_duration": {
+        "type": "int",
+        "description": "闭嘴持续多久（秒）",
+        "hint": "触发掌嘴词后，保持不主动说话的时间。默认 600（10 分钟）。",
+        "default": 600
+      },
+      "poke_on_reply_enabled": {
+        "type": "bool",
+        "description": "回复后戳一下对方",
+        "hint": "仅群聊生效，仅 QQ 平台支持，其他平台自动跳过。",
+        "default": true
+      },
+      "poke_on_reply_cooldown": {
+        "type": "int",
+        "description": "两次戳一戳至少隔多久（秒）",
+        "hint": "同一个群里两次戳人的最短间隔，避免连续回复时一直戳。默认 60。",
+        "default": 60
+      }
+    }
+  },
+
+  "access_control": {
+    "type": "object",
+    "description": "[权限与过滤] 只对谁生效、聊天记录归它管",
+    "hint": "控制插件只对谁生效，以及群聊和私聊的聊天记录要不要交给天使之心重新整理。",
+    "items": {
+      "whitelist_enabled": {
+        "type": "bool",
+        "description": "只对白名单生效",
+        "hint": "开启后，只有下面名单里的群聊或好友会触发插件。",
+        "default": false
+      },
+      "chat_ids": {
+        "type": "list",
+        "description": "白名单里的群号或好友 QQ",
+        "hint": "填写需要启用的群聊或好友 QQ 号，可填多个。",
+        "items": { "type": "string" },
+        "default": []
+      },
+      "group_chat_enhancement": {
+        "type": "bool",
+        "description": "群聊聊天记录归它管",
+        "hint": "开启后，群消息发给主模型前会先由天使之心重新整理聊天记录；请关闭 AstrBot 原生的群聊上下文，避免重复拼接。",
+        "default": true
+      },
+      "takeover_private_chat_context": {
+        "type": "bool",
+        "description": "私聊聊天记录归它管",
+        "hint": "开启后，私聊消息发给主模型前也会由天使之心重新整理聊天记录。",
+        "default": false
+      }
+    }
+  },
+
+  "context_compression": {
+    "type": "object",
+    "description": "聊天记录太长时怎么办",
+    "hint": "聊天记录太长时，它会自动整理历史，保留近期内容和摘要，避免超过模型能处理的上限。",
+    "items": {
+      "max_conversation_tokens": {
+        "type": "int",
+        "description": "最多记多少聊天内容（Token）",
+        "hint": "实际整理上限取这里和模型上限中较小的那个；填 0 表示只按模型上限。",
+        "default": 100000
+      },
+      "content_retain_tokens": {
+        "type": "int",
+        "description": "整理后至少留多少 Token",
+        "hint": "整理完成后，记录里至少留下这么多正文 Token。群聊按全部内容计算；私聊另有摘要，不占这份额度。",
+        "default": 10000
+      },
+      "forgetting_timeout": {
+        "type": "int",
+        "description": "多久没整理就强制整理一次（秒）",
+        "hint": "距离上次整理超过这个时间，收到新消息时会强制整理一次；填 0 表示不按时间强制。默认 86400（1 天）。",
+        "default": 86400
+      }
+    }
+  },
+
+  "output_rewrite": {
+    "type": "object",
+    "description": "发出去前先修整一下",
+    "hint": "回复发到 QQ 前，先修整格式，必要时把长文变成图片。",
+    "items": {
+      "strip_markdown_enabled": {
+        "type": "bool",
+        "description": "自动去掉 Markdown 格式",
+        "hint": "开启后，发送前把 Markdown 格式转成纯文本，更适合 QQ 显示。",
+        "default": true
+      },
+      "strip_period_before_newline": {
+        "type": "bool",
+        "description": "换行前的句号自动去掉",
+        "hint": "开启后，换行前的「。」会被去掉，例如「你好。\\n明天见。」变成「你好\\n明天见」。",
+        "default": false
+      },
+      "long_text_image_enabled": {
+        "type": "bool",
+        "description": "长回复自动转成图片",
+        "hint": "开启后，超过字数的纯文本回复会排成竖版长图再发，避免群里刷屏；带 @、引用或图片的回复保持原样。",
+        "default": true
+      },
+      "long_text_image_threshold": {
+        "type": "int",
+        "description": "超过多少字转成图片",
+        "hint": "回复达到这个字数才转长图；低于这个字数直接发文字。",
+        "default": 800
+      }
+    }
+  }
+}

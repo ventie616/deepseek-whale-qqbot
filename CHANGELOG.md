@@ -1,5 +1,38 @@
 # 变更记录
 
+## v3.3（2026-12-22）—— 控制台收口，桌面分身与会员音源
+
+### 控制台成为唯一入口
+- 新增 AstrBot 管理接口：`/api/astrbot/status`、`/start`、`/stop`、`/restart`、`/logs`
+- 新增反向代理 `ANY /astrbot/*` → `127.0.0.1:6185`，外部只需控制台地址 + token
+- 新增全局运行开关 `runtime_switch.json`：自主插件（说说/翻唱/主动/读书/上网/日记/通知…）默认暂停，
+  控制台点「启动」才跑；`tools/runtime_gate.py` 在 9 个插件循环里检查
+- 看门狗只守 AstrBot；SnowLuma 改为手动启动 / 手动注入，不再自动拉起
+- 看门狗计划任务禁用，AstrBot 不再开机自启（全部由控制台操作）
+- 服务页新增 AstrBot 状态卡 + 启动/停止/重启按钮，15 秒刷新
+
+### 桌面
+- `desk_peek`：只读前台窗口标题与进程，带敏感词过滤（密码/银行/病历/验证码…），可选截图（默认关）
+- 控制台「屏幕权限」开关；命令 `/在看什么` `/允许看屏幕` `/不许看屏幕`
+- DSH 桌宠改用 dsh-pet 原生渲染（真透明、30 fps、360px 右下角），不再用 Python 抽帧
+- `tools/sync_pet_persona.py`：每 6 小时把人格与当前心情同步进桌宠 `whisperPrompt`
+- 桌宠自带 DeepSeek standalone 配置（`standalone-ai.json`）
+
+### 翻唱
+- 酷狗会员接入：`secrets/kugou_cookie.txt` + `play/songinfo` 签名接口，
+  有会员时按 **SQ（无损）→ HQ（320k）→ 128k** 取源，酷狗优先、B站兜底
+- 自动唱前检查 QQ 适配器是否已连接（未连不渲染、不扣次数）；发送失败 10 秒重试最多 4 次
+- 实测：《稻香》930 kbps / 《海屿你》1038 kbps 无损源，渲染 45 秒，发送成功
+
+### 插件
+- 新装：`screen_companion` 3.3.1（看屏幕）、`angel_heart` 2.6.10（群聊读空气）、
+  `stealer` 3.2.5（表情包小偷，3.3.2 需 AstrBot ≥4.30 故回退）、`browser` 2.0.1（操控浏览器）
+- 修复 `bili_pusher` 重复函数定义（旧版覆盖新版）
+- 修复 11 个文件的 docstring `\Q` 转义警告；清理 794 MB 缓存与旧音频
+
+### 文档
+- `docs/更新目录.md` 同步 v3.3；README 保持入口链接
+
 ## v3.2（2026-11-17）—— 情绪会过夜，说话从真人身上学
 
 ### 情绪：跨天继承

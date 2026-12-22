@@ -1,7 +1,7 @@
 """她自己读点东西：古文 / 短篇 / 书评，读完写一段，进她的房间。
 
 读的东西会成为「自省」的素材——她可以拿它当参照，慢慢改自己。
-"""
+r"""
 
 from __future__ import annotations
 
@@ -20,6 +20,16 @@ import sys as _sys
 _sys.path.insert(0, r'D:\QQrobot\tools')
 from offpeak import is_offpeak as _is_offpeak
 from persona_learning import UNTRUSTED, persona_core
+
+
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
 
 ROOT = Path(r"D:\QQrobot")
 CFG = ROOT / "her_reading.json"
@@ -664,6 +674,9 @@ class HerReading(star.Star):
     async def _loop(self) -> None:
         await asyncio.sleep(180)
         while True:
+            if not _gate_active():
+                await asyncio.sleep(60)
+                continue
             cfg = self._cfg()
             await asyncio.sleep(random.randint(int(cfg.get("min_hours", 8)),
                                                int(cfg.get("max_hours", 14))) * 3600)

@@ -19,6 +19,16 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.star.filter.command import GreedyStr
 
+
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
+
 ROOT = Path(r"D:\QQrobot")
 CFG = ROOT / "qzone_post.json"
 LOG = ROOT / "qzone_posts.jsonl"
@@ -343,6 +353,9 @@ class QzonePost(star.Star):
 
         async def loop() -> None:
             while True:
+                if not _gate_active():
+                    await asyncio.sleep(60)
+                    continue
                 await asyncio.sleep(60)
                 try:
                     await self._auto_tick()

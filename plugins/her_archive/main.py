@@ -1,4 +1,4 @@
-"""她的一天：把房间 / 读书 / 翻唱 / 上网 / 说说 汇总成按天的档案。
+r"""她的一天：把房间 / 读书 / 翻唱 / 上网 / 说说 汇总成按天的档案。
 
 定时（默认每 30 分钟）重新生成当天档案：
   D:\QQrobot\her_archive\YYYY-MM-DD.md
@@ -28,6 +28,11 @@ try:
     except Exception:
         _build_tieba = None
         _pick_tieba = None
+
+    try:
+        from sync_pet_persona import sync_persona as _sync_pet
+    except Exception:
+        _sync_pet = None
 except Exception:  # 没有采样工具时静默跳过
     _build_samples = None
     _pick_samples = None
@@ -208,6 +213,18 @@ class HerArchive(star.Star):
             ):
                 _build_samples()
                 logger.info("[her_archive] 已刷新说话样本")
+            # 桌宠人设与心情同步（6 小时一次）
+            try:
+                if _sync_pet is not None and (
+                    not (ROOM / ".pet_sync").exists()
+                    or (datetime.now().timestamp() - (ROOM / ".pet_sync").stat().st_mtime) > 6 * 3600
+                ):
+                    _sync_pet()
+                    (ROOM / ".pet_sync").write_text(datetime.now().isoformat(), encoding="utf-8")
+                    logger.info("[her_archive] 已同步桌宠人设")
+            except Exception:
+                pass
+
             tieba_file = ROOM / "tieba_style.md"
             if _build_tieba is not None and (
                 not tieba_file.exists() or (datetime.now().timestamp() - tieba_file.stat().st_mtime) > 6 * 3600
@@ -278,17 +295,6 @@ class HerArchive(star.Star):
             line = self.summary(y)
             if line:
                 parts.append(f"【昨天】{line}")
-            try:
-                if _pick_samples is not None:
-                    samples = _pick_samples(5)
-                    if samples:
-                        parts.append("【他平时说话的样子，学语气不学内容】\n" + "\n".join(f"- {s}" for s in samples))
-                if _pick_tieba is not None:
-                    tb = _pick_tieba(3)
-                    if tb:
-                        parts.append("【贴吧里的人怎么说话，学语气不学内容】\n" + "\n".join(f"- {s}" for s in tb))
-            except Exception:
-                pass
             if parts:
                 req.system_prompt = (req.system_prompt or "") + "\n\n" + "\n\n".join(parts)
         except Exception:

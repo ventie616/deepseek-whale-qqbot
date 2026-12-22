@@ -1,4 +1,4 @@
-"""定时刷 B 站 → 挑到有意思的视频 → 在视频下发评论 @ 主人（失败回退到 QQ 私聊）。
+r"""定时刷 B 站 → 挑到有意思的视频 → 在视频下发评论 @ 主人（失败回退到 QQ 私聊）。
 
 配置：D:\\QQrobot\\bili_push.json
 状态：D:\\QQrobot\\bili_push_state.json
@@ -10,6 +10,14 @@
 """
 
 from __future__ import annotations
+
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
 
 import asyncio
 import hashlib
@@ -1149,43 +1157,6 @@ class Main(star.Star):
             return rest + " " + cur
         return text
 
-    @staticmethod
-    def _strip_labels(text: str) -> str:
-        """模型偶尔会把"第一行：/第二行："当正文输出，清掉。"""
-        out = []
-        for line in text.splitlines():
-            line = re.sub(r"^\s*(第[一二12]行|行[12])\s*[：:]\s*", "", line)
-            line = re.sub(r"(第[一二12]行|行[12])\s*[：:]\s*", "", line)
-            if line.strip():
-                out.append(line.strip())
-        return "\n".join(out)
-
-    @classmethod
-    def _ensure_summon(cls, text: str, recent: list[str] | None = None) -> str:
-        """保证两行里的第二行是"叫他过来看"；模型没写就补一句。"""
-        lines = [x.strip() for x in text.splitlines() if x.strip()]
-        if not lines:
-            return text
-        if len(lines) == 1:
-            # 单行输出：拆成两半当两行
-            s = lines[0]
-            pad = max(6, len(s) // 2)
-            lines = [s[:pad].strip(), s[pad:].strip()] if len(s) > 12 else [s, ""]
-        second = lines[1] if len(lines) > 1 else ""
-        if not any(w in second for w in cls.SUMMON_WORDS):
-            used = " ".join((recent or [])[-3:])
-            pool = [s for s in cls.SUMMON_WORDS if s not in used] or list(cls.SUMMON_WORDS)
-            summon = random.choice(pool) + " "
-            second = summon + second
-        else:
-            # 召唤词后面别再拖第三句：截到召唤词后 6 个字
-            for w in cls.SUMMON_WORDS:
-                idx = second.find(w)
-                if idx >= 0:
-                    second = second[: idx + len(w) + 6].strip("，、 ！")
-                    break
-        lines[1] = second
-        return "\n".join(lines[:2])
 
     def _fetch_danmaku(self, cid: int, limit: int = 600) -> list[str]:
         """拉 XML 弹幕（服务端是 raw deflate 压缩的）。"""
@@ -2273,6 +2244,9 @@ class Main(star.Star):
     async def _loop(self) -> None:
         await asyncio.sleep(10)
         while not self._stop:
+            if not _gate_active():
+                await asyncio.sleep(60)
+                continue
             self._reload_cfg()
             if not self._in_active_window():
                 wait = self._seconds_until_window()

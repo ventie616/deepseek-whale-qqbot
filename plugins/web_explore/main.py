@@ -5,6 +5,14 @@
 
 from __future__ import annotations
 
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
 import asyncio
 import json
 import ipaddress
@@ -24,6 +32,9 @@ _sys.path.insert(0, r'D:\QQrobot\tools')
 from offpeak import is_offpeak as _is_offpeak
 from delivered_shares import DeliveredShares
 from persona_learning import (
+
+
+
     MAX_OPEN_TASKS, UNTRUSTED, LearningAgenda, LearningJournal, build_note,
     clean, parse_object, persona_core, public_url, wait_hours,
 )
@@ -839,6 +850,9 @@ class WebExplore(star.Star):
     async def _loop(self) -> None:
         await asyncio.sleep(90)
         while True:
+            if not _gate_active():
+                await asyncio.sleep(60)
+                continue
             cfg = self._cfg()
             delay = random.randint(int(cfg.get("min_minutes", 150)),
                                    int(cfg.get("max_minutes", 260))) * 60

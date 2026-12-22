@@ -8,6 +8,14 @@
 
 from __future__ import annotations
 
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
 import asyncio
 import json
 import re
@@ -229,11 +237,11 @@ class Main(star.Star):
 - B站 和群聊只是背景，用得上就带一句，用不上就不提
 - 4~6 句，120~220 字，第一人称，口语
 - 不要标题、不要列点、不要"今天真是充实的一天"这种总结腔
-- 想不出什么就少写，别编
+- 当天没有聊天或浏览记录就少写，只写有依据的状态；不从旧日记补造今天的经历或连续天数
 - 只输出日记正文，不要解释"""
 
         if style:
-            system += "\n\n【你以前写的日记，保持这个语气】\n" + "\n---\n".join(style)
+            system += "\n\n【以往日记，只参考语气，不把其中的事件、天数和情绪续写成今天的事实】\n" + "\n---\n".join(style)
 
         prompt = _day_events(day) + "\n\n用你的话写今天的日记。"
         if nudge:
@@ -290,6 +298,9 @@ class Main(star.Star):
     async def _loop(self) -> None:
         await asyncio.sleep(120)
         while not self._stop:
+            if not _gate_active():
+                await asyncio.sleep(60)
+                continue
             try:
                 now = datetime.now()
                 if now.hour >= WRITE_HOUR:
@@ -314,6 +325,12 @@ class Main(star.Star):
     # ---------------- 注入 ----------------
     @filter.on_llm_request()
     async def inject_diary(self, event: AstrMessageEvent, req) -> None:
+        message = event.get_message_str() or ""
+        if not re.search(
+            r"日记|昨天|前天|这些天|这几天|还记得|那几天|"
+            r"(?:最近|今天|之前|上次).{0,8}(?:刷|看|干|做|发|聊|过得)", message
+        ):
+            return
         today = date.today()
         y = (today - timedelta(days=1)).strftime("%Y-%m-%d")
         y_text = self._read(y)
@@ -327,8 +344,9 @@ class Main(star.Star):
             return
         _extra(req, (
             "\n\n" + "\n\n".join(chunks)
-            + "\n（这是你自己写的日记，是你真实经历过的事。聊到相关的可以自然提起，"
-            "别原样背，也别说是系统给的。）"
+            + "\n（日记是过去写下的感受和自述，不是已核验的事件清单。"
+            "只用与当前问题相关的部分；事实、日期和发送结果以对应记录为准。"
+            "过去的失落不代表当前情绪，不据此责问对方，也不照搬旧句子。）"
         ))
 
     # ---------------- 指令 ----------------

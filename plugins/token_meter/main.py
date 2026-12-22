@@ -1,4 +1,4 @@
-"""Token 计量：把每次 LLM 调用的 token 用量记下来，供控制台展示。
+r"""Token 计量：把每次 LLM 调用的 token 用量记下来，供控制台展示。
 
 做法：在 initialize() 时把当前所有 provider 实例的 text_chat 包一层，
 调用完从 resp.raw_completion.usage 里取 prompt/completion/cached。

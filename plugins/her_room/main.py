@@ -8,6 +8,14 @@
 
 from __future__ import annotations
 
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
 import asyncio
 import json
 import random
@@ -415,6 +423,9 @@ class HerRoom(star.Star):
 
         await asyncio.sleep(300)
         while True:
+            if not _gate_active():
+                await asyncio.sleep(60)
+                continue
             cfg = self._cfg()
             lo = int(cfg.get("reflect_min_hours", 20))
             hi = int(cfg.get("reflect_max_hours", 30))

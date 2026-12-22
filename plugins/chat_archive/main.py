@@ -1,4 +1,4 @@
-"""聊天存档：把群聊/私聊原文按天追加到 JSONL，零 token 成本。
+r"""聊天存档：把群聊/私聊原文按天追加到 JSONL，零 token 成本。
 
 目录结构：
   D:\\QQrobot\\chat_archive\\<平台_会话类型_会话号>\\<YYYY-MM-DD>.jsonl

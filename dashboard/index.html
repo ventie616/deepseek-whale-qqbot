@@ -215,7 +215,13 @@
     <button onclick="openURL('/knowledge')">知识图谱</button>
     <button onclick="openURL('http://127.0.0.1:6185')">AstrBot 后台</button>
     <button onclick="openURL('http://127.0.0.1:5099')">SnowLuma 后台</button>
+      <button id="desk-btn" onclick="toggleDesk()" style="background:#15803d;color:#fff;border:0;border-radius:6px;padding:6px 14px;font-weight:600;cursor:pointer">屏幕权限：开</button>
   </div>
+</div>
+<div id="switch-bar" style="display:flex;align-items:center;gap:10px;margin-bottom:12px;padding:10px 14px;border-radius:10px;background:#f1f5f9;border:1px solid #cbd5e1">
+  <b id="switch-text" style="color:#334155">自主行为：读取中…</b>
+  <button id="switch-btn" onclick="toggleSwitch()" style="padding:6px 16px;border-radius:6px;border:0;background:#15803d;color:#fff;font-weight:600;cursor:pointer">启动</button>
+  <span class="sub" id="switch-hint" style="color:#64748b"></span>
 </div>
 <div class="grid">
   <div class="card">
@@ -530,7 +536,16 @@
 <section class="pane" id="pane-service" data-group="概览">
 <h2>服务</h2>
 <div class="card">
+  <div id="ab-box" style="margin-bottom:10px;padding:10px 12px;border-radius:8px;background:#f1f5f9;border:1px solid #cbd5e1">
+    <b id="ab-text">AstrBot：读取中…</b>
+    <span class="sub" id="ab-pid" style="margin-left:8px;color:#64748b"></span>
+  </div>
   <div class="btns">
+    <button class="primary" onclick="abAction('start')">启动 AstrBot</button>
+    <button class="danger" onclick="abAction('stop')">停止 AstrBot</button>
+    <button onclick="abAction('restart')">重启 AstrBot</button>
+  </div>
+  <div class="btns" style="margin-top:10px">
     <button class="primary" onclick="service('start')">启动全部</button>
     <button class="danger" onclick="service('stop')">停止全部</button>
     <button onclick="service('restart')">重启 AstrBot</button>
@@ -579,6 +594,122 @@
 </main>
 </div>
 <script>
+let abRunning = false;
+
+async function loadAstrbot() {
+  try {
+    const d = await api('/api/astrbot/status');
+    abRunning = !!d.running;
+    const box = document.getElementById('ab-box');
+    const txt = document.getElementById('ab-text');
+    const pid = document.getElementById('ab-pid');
+    if (!txt) return;
+    if (abRunning) {
+      const up = d.uptime_sec ? Math.floor(d.uptime_sec / 60) + ' 分钟' : '';
+      txt.textContent = 'AstrBot：运行中';
+      txt.style.color = '#166534';
+      box.style.background = '#dcfce7'; box.style.borderColor = '#86efac';
+      pid.textContent = `pid ${d.pid || '-'} · 已运行 ${up}`;
+    } else {
+      txt.textContent = 'AstrBot：已停止';
+      txt.style.color = '#7f1d1d';
+      box.style.background = '#fee2e2'; box.style.borderColor = '#fca5a5';
+      pid.textContent = '';
+    }
+  } catch (e) {}
+}
+
+async function abAction(what) {
+  try {
+    const r = await fetch('/api/astrbot/' + what, {
+      method: 'POST',
+      headers: {'X-Token': TOKEN, 'Content-Type': 'application/json'},
+      body: '{}',
+    });
+    const d = await r.json();
+    if (!d.ok) { alert('失败：' + (d.error || '')); return; }
+    setTimeout(loadAstrbot, what === 'start' ? 3000 : 1500);
+    setTimeout(loadAstrbot, 12000);
+  } catch (e) { alert('请求失败：' + e); }
+}
+
+document.addEventListener('DOMContentLoaded', () => { loadAstrbot(); setInterval(loadAstrbot, 15000); });
+
+let deskState = false;
+
+async function loadDesk() {
+  try {
+    const d = await api('/api/desk');
+    deskState = !!d.enabled;
+    const b = document.getElementById('desk-btn');
+    if (!b) return;
+    b.textContent = deskState ? '屏幕权限：开（点我关）' : '屏幕权限：关（点我开）';
+    b.style.background = deskState ? '#15803d' : '#94a3b8';
+  } catch (e) {}
+}
+
+async function toggleDesk() {
+  const want = !deskState;
+  try {
+    const r = await fetch('/api/desk', {
+      method: 'POST',
+      headers: {'X-Token': TOKEN, 'Content-Type': 'application/json'},
+      body: JSON.stringify({enabled: want}),
+    });
+    const d = await r.json();
+    if (!d.ok) { alert('切换失败'); return; }
+    deskState = want;
+    loadDesk();
+  } catch (e) { alert('请求失败：' + e); }
+}
+
+document.addEventListener('DOMContentLoaded', () => { loadDesk(); setInterval(loadDesk, 30000); });
+
+let switchState = false;
+
+async function loadSwitch() {
+  try {
+    const d = await api('/api/switch');
+    switchState = !!d.active;
+    const bar = document.getElementById('switch-bar');
+    const btn = document.getElementById('switch-btn');
+    const txt = document.getElementById('switch-text');
+    const hint = document.getElementById('switch-hint');
+    if (!txt) return;
+    if (switchState) {
+      bar.style.background = '#dcfce7'; bar.style.borderColor = '#86efac';
+      txt.textContent = '自主行为：运行中';
+      txt.style.color = '#166534';
+      btn.textContent = '停止'; btn.style.background = '#b91c1c';
+      hint.textContent = '说说/翻唱/主动/读书/上网 会自己动';
+    } else {
+      bar.style.background = '#f1f5f9'; bar.style.borderColor = '#cbd5e1';
+      txt.textContent = '自主行为：已暂停';
+      txt.style.color = '#334155';
+      btn.textContent = '启动'; btn.style.background = '#15803d';
+      hint.textContent = '只有你点启动，她才会自己动';
+    }
+  } catch (e) {}
+}
+
+async function toggleSwitch() {
+  const want = !switchState;
+  try {
+    const r = await fetch('/api/switch', {
+      method: 'POST',
+      headers: {'X-Token': TOKEN, 'Content-Type': 'application/json'},
+      body: JSON.stringify({active: want}),
+    });
+    const d = await r.json();
+    if (!d.ok) { alert('切换失败'); return; }
+    switchState = want;
+    loadSwitch();
+  } catch (e) { alert('请求失败：' + e); }
+}
+
+document.addEventListener('DOMContentLoaded', () => { loadSwitch(); setInterval(loadSwitch, 30000); });
+window.addEventListener('load', () => loadSwitch());
+
 const ARCH_SUBS = ["arch-day", "arch-room", "arch-read", "arch-covers"];
 window._archSub = "arch-day";
 window._archTimer = null;

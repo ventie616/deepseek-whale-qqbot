@@ -1,4 +1,4 @@
-"""私聊主动搭话（黏人版）：只对指定 QQ 生效。
+r"""私聊主动搭话（黏人版）：只对指定 QQ 生效。
 
 比第一版多做四件事：
 1. 更密的间隔（45~90 分钟）+ 更高日上限
@@ -34,6 +34,16 @@ from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
 from astrbot.core.message.message_event_result import MessageChain
+
+
+try:
+    import sys as _sys_gate
+    _sys_gate.path.insert(0, str(__import__("pathlib").Path(r"D:\QQrobot") / "tools"))
+    from runtime_gate import is_active as _gate_active
+except Exception:  # 没有开关文件时按「允许」处理，避免误伤
+    def _gate_active():
+        return True
+
 
 CONFIG_PATH = Path(r"D:\QQrobot\proactive_dm.json")
 STATE_PATH = Path(r"D:\QQrobot\proactive_dm_state.json")
@@ -239,7 +249,7 @@ class Main(star.Star):
         style = {
             "morning": "现在刚起床不久，主动跟主人道个早安——可以顺带说今天想干嘛，或者问他睡醒没。别太正式。",
             "night": "快到他睡觉的点了，主动说一句睡前的话——催他去睡、或者说自己困了但不舍得。",
-            "followup": "你刚给他发过一句，他没回。再补一句很短的追问，像真人那种：人呢 / 睡着了 / 看见没。不要质问，不要连发第三句。",
+            "followup": "上一条还没收到回复。如果确有一条新信息要补充，可以补一句；没有新内容就输出空串，不催问他为什么没回。",
             "normal": "你想主动找主人说句话：可能想他了、找借口搭话、报备自己在干嘛、或者提一句刚刷到的视频。",
         }.get(kind, "")
 
@@ -249,9 +259,9 @@ class Main(star.Star):
             f"{self._memory_hint()}\n"
             f"{talk}\n\n"
             f"最近已经说过这些，务必换角度、换话题，别重复：{avoid}\n\n"
-            "用鲸鱼娘的口吻发一句，10~25 字。**要具体**：说清你在干嘛/看到什么/想吃什么，\n"
+            "用平时聊天的语气发一小句，只说一件有依据、此刻想分享的事；没有就输出空串。\n"
             "不要只发「在吗」「喂」然后没下文。"
-            "她是傲娇式黏人：嘴上嫌弃，实际上总想找他；可以抱怨他半天不理，但下一句又软下来。"
+            "不用固定的嘴硬转折，不抱怨他没回，不编造活动；最近已经讲过的内容不用换个说法再讲。"
             "只输出这一句，不要解释。"
         )
         try:
@@ -331,6 +341,9 @@ class Main(star.Star):
     async def _loop(self) -> None:
         await asyncio.sleep(60)
         while not self._stop:
+            if not _gate_active():
+                await asyncio.sleep(60)
+                continue
             try:
                 self._roll_day()
                 h = datetime.now().hour + datetime.now().minute / 60

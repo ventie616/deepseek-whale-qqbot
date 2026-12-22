@@ -1,0 +1,306 @@
+"""验证语境分析器的模板加载、占位符替换、情绪解析及模型弃选处理。
+"""
+
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from core.config.config import PluginConfig
+from core.processing.natural_emotion_analyzer import (
+    EmotionQuery,
+    NaturalEmotionAnalyzer,
+    _EMOTION_ABSTAIN,
+    _EMOTION_ANALYSIS_DEFAULT_TEMPLATE,
+)
+
+
+def _build_plugin(config=None, llm_result="happy"):
+    config = config if config is not None else PluginConfig(None)
+    context = types.SimpleNamespace(
+        llm_generate=AsyncMock(
+            return_value=types.SimpleNamespace(completion_text=llm_result)
+        ),
+        get_current_chat_provider_id=AsyncMock(return_value="provider-test"),
+    )
+    return types.SimpleNamespace(plugin_config=config, context=context)
+
+
+def _build_analyzer(config=None, llm_result="happy"):
+    return NaturalEmotionAnalyzer(_build_plugin(config, llm_result))
+
+
+def _dummy_event():
+    return types.SimpleNamespace(unified_msg_origin="test-origin")
+
+
+class TestTemplateLoading:
+    def test_clean_text_does_not_parse_removed_emotion_markers(self):
+        analyzer = _build_analyzer()
+        assert analyzer._clean_text("  &&happy&&   hello  ") == "&&happy&& hello"
+
+    def test_default_template_used_when_prompt_empty(self):
+        analyzer = _build_analyzer(PluginConfig(None))
+        assert analyzer._emotion_analysis_template == _EMOTION_ANALYSIS_DEFAULT_TEMPLATE
+
+    def test_default_template_has_required_placeholders(self):
+        for key in ("{emotion_list}", "{llm_reply}", "{user_message}"):
+            assert key in _EMOTION_ANALYSIS_DEFAULT_TEMPLATE
+
+    def test_default_template_uses_context_for_query_and_emotion_priors(self):
+        text = _EMOTION_ANALYSIS_DEFAULT_TEMPLATE
+        assert "以助手回复的立场和语气为准" in text
+        assert "保留原句中的否定含义" in text
+        assert "从给定分类中按相关度选 0~3 项" in text
+
+    def test_default_template_renders_without_key_error(self):
+        analyzer = _build_analyzer()
+        prompt = analyzer._render_emotion_analysis_template(
+            _EMOTION_ANALYSIS_DEFAULT_TEMPLATE,
+            emotion_list="happy, sigh",
+            llm_reply="又被安排加班了",
+            user_message="今天好累",
+        )
+        assert '{"query":"安慰加班 辛苦了早点休息"' in prompt
+        assert "{emotion_list}" not in prompt
+        assert "{llm_reply}" not in prompt
+        assert "{user_message}" not in prompt
+
+    def test_legacy_unescaped_prompt_renders_without_key_error(self):
+        # 验证模板中的 JSON 花括号按原样输出，支持的占位符正常替换。
+        cfg = PluginConfig(
+            {"emotion_analysis_prompt": _EMOTION_ANALYSIS_DEFAULT_TEMPLATE}
+        )
+        analyzer = _build_analyzer(cfg)
+        prompt = analyzer._render_emotion_analysis_template(
+            analyzer._emotion_analysis_template,
+            emotion_list="happy, sigh",
+            llm_reply="又被安排加班了",
+            user_message="今天好累",
+        )
+        assert '{"query":"安慰加班 辛苦了早点休息"' in prompt
+        assert "又被安排加班了" in prompt
+
+    def test_custom_template_is_loaded_and_stripped(self):
+        cfg = PluginConfig(
+            {"emotion_analysis_prompt": "  {emotion_list} | {llm_reply} | {user_message}  "}
+        )
+        analyzer = _build_analyzer(cfg)
+        assert analyzer._emotion_analysis_template == "{emotion_list} | {llm_reply} | {user_message}"
+        assert analyzer._emotion_analysis_template != _EMOTION_ANALYSIS_DEFAULT_TEMPLATE
+
+    def test_whitespace_only_prompt_falls_back_to_default(self):
+        analyzer = _build_analyzer(PluginConfig({"emotion_analysis_prompt": "   "}))
+        assert analyzer._emotion_analysis_template == _EMOTION_ANALYSIS_DEFAULT_TEMPLATE
+
+    def test_analyzer_tracks_last_analysis_abstained_flag(self):
+        analyzer = _build_analyzer()
+        assert analyzer.last_analysis_abstained is False
+
+
+class TestEmotionListText:
+    def test_build_emotion_list_uses_default_categories(self):
+        analyzer = _build_analyzer()
+        text = analyzer._build_emotion_list_text()
+        assert "happy(" in text
+        assert "angry(" in text
+        assert ", " in text
+
+    def test_build_emotion_list_with_custom_category_info(self):
+        cfg = PluginConfig(
+            {
+                "categories": ["custom1", "custom2"],
+                "category_info": {
+                    "custom1": {"name": "first", "desc": "desc one"},
+                    "custom2": {"name": "second", "desc": ""},
+                },
+            }
+        )
+        analyzer = _build_analyzer(cfg)
+        text = analyzer._build_emotion_list_text()
+        assert text == "custom1(desc one), custom2(second)"
+
+    def test_build_emotion_list_falls_back_to_key(self):
+        cfg = PluginConfig({"categories": ["alpha", "beta"], "category_info": {}})
+        analyzer = _build_analyzer(cfg)
+        assert analyzer._build_emotion_list_text() == "alpha(alpha), beta(beta)"
+
+
+def test_closest_category_stays_within_configured_categories():
+    cfg = PluginConfig({"categories": ["alpha", "beta"], "category_info": {}})
+    for raw in ("", "happy", "other", "unknown", "beta"):
+        assert cfg.closest_category(raw) in {"alpha", "beta"}
+
+
+def test_update_config_keeps_all_custom_prompts():
+    cfg = PluginConfig({})
+    ok = cfg.update_config(
+        {
+            "custom_meme_classification_prompt": "custom vlm a",
+            "custom_meme_classification_with_filter_prompt": "custom vlm b",
+            "emotion_analysis_prompt": "custom emotion",
+            "steal_meme": True,
+        }
+    )
+    assert ok
+    assert cfg.steal_meme is True
+    assert cfg.custom_meme_classification_prompt == "custom vlm a"
+    assert cfg.custom_meme_classification_with_filter_prompt == "custom vlm b"
+    assert cfg.emotion_analysis_prompt == "custom emotion"
+
+
+class TestParseEmotionResult:
+    def test_direct_category(self):
+        analyzer = _build_analyzer()
+        assert analyzer._parse_emotion_result("happy") == "happy"
+
+    def test_category_inside_sentence(self):
+        analyzer = _build_analyzer()
+        assert analyzer._parse_emotion_result("分类：angry") == "angry"
+        assert analyzer._parse_emotion_result("我觉得是 sad 情绪") == "sad"
+
+    def test_whitespace_and_case_insensitive(self):
+        analyzer = _build_analyzer()
+        assert analyzer._parse_emotion_result("  Happy  ") == "happy"
+
+    def test_none_returns_abstain_sentinel(self):
+        analyzer = _build_analyzer()
+        assert analyzer._parse_emotion_result("none") is _EMOTION_ABSTAIN
+
+    def test_none_variants_return_abstain(self):
+        analyzer = _build_analyzer()
+        for variant in ("none.", "none！", "none，", "None", "none "):
+            assert analyzer._parse_emotion_result(variant) is _EMOTION_ABSTAIN
+
+    def test_unparseable_returns_none(self):
+        analyzer = _build_analyzer()
+        assert analyzer._parse_emotion_result("???") is None
+
+    def test_empty_input_returns_none(self):
+        analyzer = _build_analyzer()
+        assert analyzer._parse_emotion_result("") is None
+
+
+class TestAnalyzeEmotion(unittest.IsolatedAsyncioTestCase):
+    async def test_short_reply_returns_none_without_llm(self):
+        analyzer = _build_analyzer()
+        with patch.object(
+            analyzer, "_analyze_with_llm", new=AsyncMock(return_value="happy")
+        ) as mocked:
+            result = await analyzer.analyze_emotion(_dummy_event(), "ok")
+        self.assertIsNone(result)
+        mocked.assert_not_called()
+
+    async def test_empty_reply_returns_none(self):
+        analyzer = _build_analyzer()
+        result = await analyzer.analyze_emotion(_dummy_event(), "")
+        self.assertIsNone(result)
+
+    async def test_normal_result_clears_abstain_flag_and_updates_stats(self):
+        analyzer = _build_analyzer()
+        with patch.object(
+            analyzer, "_analyze_with_llm", new=AsyncMock(return_value="happy")
+        ):
+            result = await analyzer.analyze_emotion(_dummy_event(), "reply text here")
+        self.assertIsInstance(result, EmotionQuery)
+        self.assertEqual(result.primary, "happy")
+        self.assertFalse(analyzer.last_analysis_abstained)
+        self.assertEqual(analyzer.stats["total_analyses"], 1)
+        self.assertEqual(analyzer.stats["successful_analyses"], 1)
+
+    async def test_none_result_sets_abstain_flag_and_skips_stats(self):
+        analyzer = _build_analyzer()
+        with patch.object(
+            analyzer, "_analyze_with_llm", new=AsyncMock(return_value=_EMOTION_ABSTAIN)
+        ):
+            result = await analyzer.analyze_emotion(_dummy_event(), "reply text here")
+        self.assertIsNone(result)
+        self.assertTrue(analyzer.last_analysis_abstained)
+        self.assertEqual(analyzer.stats["total_analyses"], 0)
+
+    async def test_cache_hit_returns_cached_result(self):
+        analyzer = _build_analyzer()
+        cache_key = analyzer._get_cache_key("msg|||reply text here")
+        async with analyzer._cache_lock:
+            analyzer._cache_result(cache_key, "sad")
+        with patch.object(
+            analyzer, "_analyze_with_llm", new=AsyncMock(return_value="happy")
+        ) as mocked:
+            result = await analyzer.analyze_emotion(
+                _dummy_event(), "reply text here", user_message="msg"
+            )
+        self.assertIsInstance(result, EmotionQuery)
+        self.assertEqual(result.primary, "sad")
+        mocked.assert_not_called()
+        self.assertEqual(analyzer.stats["cache_hits"], 1)
+
+    async def test_fast_path_local_match_skips_llm(self):
+        analyzer = _build_analyzer()
+        with patch.object(
+            analyzer, "_analyze_with_llm", new=AsyncMock(return_value="troll")
+        ) as mocked:
+            result = await analyzer.analyze_emotion(_dummy_event(), "哈哈笑死我了")
+        self.assertIsInstance(result, EmotionQuery)
+        self.assertEqual(result.primary, "happy")
+        mocked.assert_not_called()
+
+    async def test_llm_failure_falls_through_without_abstain(self):
+        analyzer = _build_analyzer()
+        with patch.object(analyzer, "_analyze_with_llm", new=AsyncMock(return_value=None)):
+            result = await analyzer.analyze_emotion(_dummy_event(), "reply text here")
+        self.assertIsNone(result)
+        self.assertFalse(analyzer.last_analysis_abstained)
+        self.assertEqual(analyzer.stats["total_analyses"], 1)
+
+    async def test_legacy_unescaped_default_prompt_llm_path(self):
+        cfg = PluginConfig(
+            {"emotion_analysis_prompt": _EMOTION_ANALYSIS_DEFAULT_TEMPLATE}
+        )
+        analyzer = _build_analyzer(cfg)
+        result = await analyzer._analyze_with_llm(
+            _dummy_event(), "reply text here", user_message="msg"
+        )
+        self.assertIsInstance(result, EmotionQuery)
+        call = analyzer.plugin.context.llm_generate.await_args
+        self.assertIn('{"query":"安慰加班 辛苦了早点休息"', call.kwargs["prompt"])
+
+
+class TestReplyAnalysis(unittest.IsolatedAsyncioTestCase):
+    def _build_matcher(self, config=None):
+        return NaturalEmotionAnalyzer(_build_plugin(config))
+
+    async def test_short_reply_skips_analysis(self):
+        matcher = self._build_matcher()
+        result = await matcher.analyze_for_reply(_dummy_event(), "ok")
+        self.assertIsNone(result)
+
+    async def test_disabled_natural_analysis_returns_none(self):
+        cfg = PluginConfig({"enable_natural_emotion_analysis": False})
+        matcher = self._build_matcher(cfg)
+        result = await matcher.analyze_for_reply(_dummy_event(), "reply text here")
+        self.assertIsNone(result)
+
+    async def test_abstain_propagates_to_none(self):
+        matcher = self._build_matcher()
+        with patch.object(
+            matcher,
+            "analyze_emotion",
+            new=AsyncMock(return_value=None),
+        ):
+            result = await matcher.analyze_for_reply(_dummy_event(), "reply text here")
+        self.assertIsNone(result)
+
+    async def test_emotion_returned_from_analyzer(self):
+        matcher = self._build_matcher()
+        with patch.object(
+            matcher,
+            "analyze_emotion",
+            new=AsyncMock(return_value=EmotionQuery(True, "happy reply", ["happy"])),
+        ):
+            result = await matcher.analyze_for_reply(_dummy_event(), "reply text here")
+        self.assertIsInstance(result, EmotionQuery)
+        self.assertEqual(result.primary, "happy")
